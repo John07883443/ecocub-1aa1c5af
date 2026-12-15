@@ -114,6 +114,7 @@ export function normalizeLead(input: LeadInput): {
 /* ------------------------------------------------------------------ */
 
 type Db = { prepare: (sql: string) => { run: (...params: unknown[]) => unknown } };
+type DbRun = { lastInsertRowid?: number | bigint; changes?: number | bigint };
 
 let db: Db | null = null;
 let sqliteUnavailable = false;
@@ -143,6 +144,13 @@ async function getDb(): Promise<Db | null> {
     // возвращала бы пустоту. В WAL читатель и писатель не мешают друг другу.
     instance.exec("PRAGMA journal_mode = WAL");
     instance.exec(SCHEMA);
+    // Отметка «уведомление в Telegram ушло» (1/0, NULL — неизвестно, для старых строк).
+    // Миграция идемпотентна: на второй раз колонка уже есть, ошибку гасим.
+    try {
+      instance.exec("ALTER TABLE leads ADD COLUMN notified INTEGER");
+    } catch {
+      /* колонка уже существует */
+    }
     db = instance;
     return db;
   } catch (e) {
@@ -160,14 +168,22 @@ async function getDb(): Promise<Db | null> {
  * пока у заявки есть второй путь — уведомление в Telegram.
  */
 export async function saveLead(input: LeadInput): Promise<boolean> {
+  return (await saveLeadId(input)) !== null;
+}
+
+/**
+ * То же, что saveLead, но возвращает id строки в SQLite (0, если заявка ушла
+ * в запасной JSONL без id) или null, если записать не удалось.
+ */
+export async function saveLeadId(input: LeadInput): Promise<number | null> {
   const normalized = normalizeLead(input);
-  if (!normalized.ok || !normalized.lead) return false;
+  if (!normalized.ok || !normalized.lead) return null;
   const lead = normalized.lead;
 
   const database = await getDb();
   if (database) {
     try {
-      database
+      const res = database
         .prepare(
           `INSERT INTO leads
              (created_at, form_type, name, phone, email, message, project_slug, source_page, payload, status)
@@ -183,8 +199,8 @@ export async function saveLead(input: LeadInput): Promise<boolean> {
           lead.projectSlug,
           lead.sourcePage,
           lead.payload,
-        );
-      return true;
+        ) as DbRun;
+      return Number(res?.lastInsertRowid ?? 0);
     } catch (e) {
       console.error("Заявки: запись в SQLite не удалась:", (e as Error).message);
       // Проваливаемся в JSONL — заявка важнее выбранного формата хранения.
@@ -196,9 +212,20 @@ export async function saveLead(input: LeadInput): Promise<boolean> {
     const path = dbPath().replace(/\.db$/, "") + ".jsonl";
     await ensureDir(path);
     appendFileSync(path, JSON.stringify(lead) + "\n", "utf8");
-    return true;
+    return 0;
   } catch (e) {
     console.error("Заявки: запись в JSONL не удалась:", (e as Error).message);
-    return false;
+    return null;
+  }
+}
+
+/** Помечает, ушло ли уведомление в Telegram. Ошибок не бросает. */
+export async function markLeadNotified(id: number, notified: boolean): Promise<void> {
+  if (!id) return;
+  try {
+    const database = await getDb();
+    database?.prepare("UPDATE leads SET notified = ? WHERE id = ?").run(notified ? 1 : 0, id);
+  } catch (e) {
+    console.error("Заявки: не удалось записать отметку notified:", (e as Error).message);
   }
 }

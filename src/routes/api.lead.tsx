@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { saveLead } from "@/lib/leads.server";
+import { saveLeadId, markLeadNotified } from "@/lib/leads.server";
 import { checkSpam, HONEYPOT_FIELD } from "@/lib/antispam";
 
 /**
@@ -65,16 +65,28 @@ async function notifyTelegram(p: LeadPayload, name: string, phone: string): Prom
   if (p.attributionSummary)
     lines.push(`Источник: ${esc(p.attributionSummary.toString().slice(0, 300))}`);
 
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text: lines.join("\n"), parse_mode: "HTML" }),
-    });
-    return res.ok;
-  } catch {
-    return false;
+  // Три попытки с паузой: разовый сбой сети не должен стоить заявки владельцу.
+  // Токен в лог не попадает, пишем только код ответа или текст ошибки сети.
+  const delays = [0, 1500, 4000];
+  for (let attempt = 0; attempt < delays.length; attempt++) {
+    if (delays[attempt]) await new Promise((r) => setTimeout(r, delays[attempt]));
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text: lines.join("\n"), parse_mode: "HTML" }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) return true;
+      console.error(`Заявки: Telegram ответил ${res.status} (попытка ${attempt + 1}/${delays.length})`);
+    } catch (e) {
+      console.error(
+        `Заявки: Telegram недоступен (попытка ${attempt + 1}/${delays.length}):`,
+        (e as Error).message,
+      );
+    }
   }
+  return false;
 }
 
 export const Route = createFileRoute("/api/lead")({
@@ -104,8 +116,8 @@ export const Route = createFileRoute("/api/lead")({
 
         // Каналы независимы, поэтому запускаем оба и ждём вместе: Telegram
         // ходит по сети, и незачем задерживать на нём ответ форме.
-        const [stored, notified] = await Promise.all([
-          saveLead({
+        const [leadId, notified] = await Promise.all([
+          saveLeadId({
             formType: p.formType ?? "contact",
             name,
             phone,
@@ -121,6 +133,10 @@ export const Route = createFileRoute("/api/lead")({
           }),
           notifyTelegram(p, name, phone),
         ]);
+
+        const stored = leadId !== null;
+        if (stored) await markLeadNotified(leadId, notified);
+        if (!notified) console.error("Заявки: уведомление в Telegram НЕ ушло, заявка id=" + leadId);
 
         // Ошибку отдаём, только если заявка не ушла НИ ОДНИМ путём: тогда
         // человеку надо показать сбой и попросить повторить. Если сработал
