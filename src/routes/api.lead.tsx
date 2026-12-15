@@ -46,7 +46,39 @@ const FORM_LABELS: Record<string, string> = {
   dream: "Дом мечты · карта потребностей",
 };
 
-async function notifyTelegram(p: LeadPayload, name: string, phone: string): Promise<boolean> {
+/** IP клиента: Caddy кладёт его в X-Forwarded-For (первый адрес — клиент). */
+function clientIp(request: Request): string | null {
+  const h = request.headers;
+  const raw = h.get("x-forwarded-for") ?? h.get("x-real-ip") ?? "";
+  const ip = raw.split(",")[0]?.trim().slice(0, 64);
+  return ip || null;
+}
+
+/**
+ * Метки подозрительности. Ничего не блокируют: заявка идёт в базу, в бот и на
+ * обзвон как обычно, метки нужны владельцу, чтобы потом решать по фактам.
+ */
+function suspicionFlags(p: LeadPayload, phone: string, userAgent: string | null): string[] {
+  const flags: string[] = [];
+  const digits = phone.replace(/\D/g, "").slice(-10);
+  const msg = (p.message ?? "").toString();
+  const msgDigits = msg.replace(/\D/g, "");
+  if (/whatsapp|вацап|ватсап/i.test(msg) && digits.length >= 10 && msgDigits.includes(digits)) {
+    flags.push("template_whatsapp_phone");
+  }
+  if (!userAgent) flags.push("no_user_agent");
+  else if (/headless|python|curl|wget|node-fetch|axios|go-http|java\//i.test(userAgent)) {
+    flags.push("bot_user_agent");
+  }
+  return flags;
+}
+
+async function notifyTelegram(
+  p: LeadPayload,
+  name: string,
+  phone: string,
+  flags: string[] = [],
+): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) return false;
@@ -62,6 +94,7 @@ async function notifyTelegram(p: LeadPayload, name: string, phone: string): Prom
   if (p.sourcePage) lines.push(`Страница: ${esc(p.sourcePage.toString().slice(0, 200))}`);
   if (p.message) lines.push(`Сообщение: ${esc(p.message.toString().slice(0, 500))}`);
   lines.push(`Согласие на звонок и сообщения (в т.ч. ИИ): ${p.contactConsent === true ? "да" : "нет"}`);
+  if (flags.length) lines.push(`⚠ Похоже на бота: ${esc(flags.join(", "))}`);
   if (p.attributionSummary)
     lines.push(`Источник: ${esc(p.attributionSummary.toString().slice(0, 300))}`);
 
@@ -114,6 +147,10 @@ export const Route = createFileRoute("/api/lead")({
           return Response.json({ ok: false, reason: "invalid" }, { status: 400 });
         }
 
+        const userAgent = request.headers.get("user-agent");
+        const flags = suspicionFlags(p, phone, userAgent);
+        if (flags.length) console.warn("Заявки: подозрительная заявка —", flags.join(","));
+
         // Каналы независимы, поэтому запускаем оба и ждём вместе: Telegram
         // ходит по сети, и незачем задерживать на нём ответ форме.
         const [leadId, notified] = await Promise.all([
@@ -127,11 +164,14 @@ export const Route = createFileRoute("/api/lead")({
             sourcePage: p.sourcePage ?? null,
             payload: {
               ...(p.payload && typeof p.payload === "object" ? (p.payload as object) : {}),
+              clientIp: clientIp(request),
+              userAgent: userAgent?.slice(0, 300) ?? null,
+              suspicionFlags: flags,
               contactConsent: p.contactConsent === true,
               contactConsentText: "Согласен на звонок и сообщения, в том числе от ИИ-помощника ЭкоКуба",
             },
           }),
-          notifyTelegram(p, name, phone),
+          notifyTelegram(p, name, phone, flags),
         ]);
 
         const stored = leadId !== null;
